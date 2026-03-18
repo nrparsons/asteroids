@@ -1,0 +1,667 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Asteroid Blaster</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #000;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    height: 100vh;
+    overflow: hidden;
+    font-family: 'Courier New', monospace;
+  }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+canvas.width = window.innerWidth;
+canvas.height = window.innerHeight;
+
+window.addEventListener('resize', () => {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+  generateStars();
+  generateBackgroundAsteroids();
+});
+
+// ── State ──────────────────────────────────────────────
+const keys = {};
+let score = 0;
+let highScore = parseInt(localStorage.getItem('asteroidHighScore')) || 0;
+let lives = 5;
+let gameOver = false;
+let asteroids = [];
+let fireballs = [];
+let dynamites = [];
+let particles = [];
+let stars = [];
+let bgAsteroids = [];
+let lastTime = 0;
+let spawnTimer = 0;
+let nextSpawn = 2;
+
+// ── Helpers ────────────────────────────────────────────
+function rand(min, max) { return Math.random() * (max - min) + min; }
+function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+
+// ── Stars ──────────────────────────────────────────────
+function generateStars() {
+  stars = [];
+  for (let i = 0; i < 200; i++) {
+    stars.push({
+      x: Math.random() * canvas.width,
+      y: Math.random() * canvas.height,
+      r: Math.random() * 1.5 + 0.5,
+      brightness: Math.random() * 0.5 + 0.5
+    });
+  }
+}
+
+// ── Background Asteroids (blurry, decorative) ──────────
+function generateBackgroundAsteroids() {
+  bgAsteroids = [];
+  for (let i = 0; i < 10; i++) {
+    const radius = rand(40, 120);
+    const points = [];
+    const numPoints = 8;
+    for (let j = 0; j < numPoints; j++) {
+      const angle = (j / numPoints) * Math.PI * 2;
+      const r = radius * rand(0.7, 1.3);
+      points.push({ x: Math.cos(angle) * r, y: Math.sin(angle) * r });
+    }
+    bgAsteroids.push({
+      x: rand(50, canvas.width - 50),
+      y: rand(50, canvas.height - 50),
+      radius,
+      points,
+      opacity: rand(0.06, 0.15)
+    });
+  }
+}
+
+// ── Ship ───────────────────────────────────────────────
+const ship = {
+  x: 80,
+  y: 0,
+  width: 40,
+  height: 28,
+  speed: 280,
+  engineGlow: 0,
+  init() { this.y = canvas.height / 2; },
+  update(dt) {
+    if (keys['ArrowUp'])    this.y -= this.speed * dt;
+    if (keys['ArrowDown'])  this.y += this.speed * dt;
+    if (keys['ArrowLeft'])  this.x -= this.speed * dt;
+    if (keys['ArrowRight']) this.x += this.speed * dt;
+    this.x = Math.max(10, Math.min(canvas.width * 0.6, this.x));
+    this.y = Math.max(20, Math.min(canvas.height - 20, this.y));
+    this.engineGlow += dt * 10;
+  },
+  draw() {
+    ctx.save();
+    ctx.translate(this.x, this.y);
+
+    // Engine glow
+    const glowSize = 8 + Math.sin(this.engineGlow) * 3;
+    const grad = ctx.createRadialGradient(-this.width / 2, 0, 0, -this.width / 2, 0, glowSize + 10);
+    grad.addColorStop(0, 'rgba(100, 180, 255, 0.8)');
+    grad.addColorStop(1, 'rgba(100, 180, 255, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(-this.width / 2, 0, glowSize + 10, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Ship body
+    ctx.fillStyle = '#dde';
+    ctx.strokeStyle = '#8af';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(this.width / 2, 0);
+    ctx.lineTo(-this.width / 2, -this.height / 2);
+    ctx.lineTo(-this.width / 3, 0);
+    ctx.lineTo(-this.width / 2, this.height / 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Cockpit
+    ctx.fillStyle = '#4af';
+    ctx.beginPath();
+    ctx.arc(5, 0, 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  },
+  get hitRadius() { return 14; }
+};
+
+// ── Difficulty scaling (every 200 points) ──────────────
+function getDifficultyLevel() { return Math.floor(score / 200); }
+function getAsteroidSpeed() { return 80 + getDifficultyLevel() * 20; }
+function getSpawnInterval() { return Math.max(0.6, rand(1.8, 3.0) - getDifficultyLevel() * 0.25); }
+
+// ── Asteroid generation ────────────────────────────────
+function createAsteroid() {
+  const radius = rand(25, 60);
+  const numPoints = 10;
+  const points = [];
+  for (let i = 0; i < numPoints; i++) {
+    const angle = (i / numPoints) * Math.PI * 2;
+    const r = radius * rand(0.75, 1.25);
+    points.push({ angle, r });
+  }
+  return {
+    x: canvas.width + radius,
+    y: rand(radius, canvas.height - radius),
+    radius,
+    baseRadius: radius,
+    speed: getAsteroidSpeed(),
+    points,
+    state: 'normal',    // 'normal', 'burning'
+    burnTimer: 0,
+    burnDuration: 2.5,
+    dead: false
+  };
+}
+
+// ── Fireball ───────────────────────────────────────────
+function createFireball() {
+  return {
+    x: ship.x + ship.width / 2,
+    y: ship.y,
+    radius: 8,
+    speed: 400,
+    dead: false
+  };
+}
+
+// ── Dynamite ───────────────────────────────────────────
+function createDynamite() {
+  return {
+    x: ship.x + ship.width / 2,
+    y: ship.y,
+    width: 18,
+    height: 8,
+    speed: 300,
+    fuseAngle: 0,
+    dead: false
+  };
+}
+
+// ── Particles ──────────────────────────────────────────
+function spawnFireParticles(x, y, count) {
+  for (let i = 0; i < count; i++) {
+    particles.push({
+      x: x + rand(-10, 10),
+      y: y + rand(-10, 10),
+      vx: rand(-30, 30),
+      vy: rand(-80, -20),
+      life: rand(0.3, 0.8),
+      maxLife: 0.8,
+      radius: rand(2, 5),
+      type: 'fire',
+      color: Math.random() > 0.5 ? '#f80' : (Math.random() > 0.5 ? '#fa0' : '#f44')
+    });
+  }
+}
+
+function spawnExplosion(x, y, radius) {
+  // Debris chunks
+  for (let i = 0; i < 25; i++) {
+    const angle = rand(0, Math.PI * 2);
+    const speed = rand(100, 350);
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      life: rand(0.5, 1.2),
+      maxLife: 1.2,
+      radius: rand(2, 6),
+      type: 'debris',
+      color: Math.random() > 0.5 ? '#aaa' : '#888'
+    });
+  }
+  // Flash particles
+  for (let i = 0; i < 15; i++) {
+    const angle = rand(0, Math.PI * 2);
+    const speed = rand(50, 200);
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      life: rand(0.2, 0.5),
+      maxLife: 0.5,
+      radius: rand(3, 8),
+      type: 'flash',
+      color: Math.random() > 0.3 ? '#ff0' : '#f80'
+    });
+  }
+  // Expanding ring
+  particles.push({
+    x, y,
+    vx: 0, vy: 0,
+    life: 0.6,
+    maxLife: 0.6,
+    radius: 5,
+    maxRadius: radius * 3,
+    type: 'ring',
+    color: '#fa0'
+  });
+}
+
+// ── Input ──────────────────────────────────────────────
+window.addEventListener('keydown', (e) => {
+  keys[e.code] = true;
+
+  if (gameOver && e.code === 'KeyR') {
+    resetGame();
+    return;
+  }
+  if (gameOver) return;
+
+  // Alt = fireball
+  if (e.code === 'AltLeft' || e.code === 'AltRight') {
+    e.preventDefault();
+    if (fireballs.length < 3) {
+      fireballs.push(createFireball());
+    }
+  }
+
+  // Space = dynamite
+  if (e.code === 'Space') {
+    e.preventDefault();
+    if (dynamites.length < 1) {
+      dynamites.push(createDynamite());
+    }
+  }
+});
+
+window.addEventListener('keyup', (e) => {
+  keys[e.code] = false;
+});
+
+// Prevent context menu from Alt key
+window.addEventListener('contextmenu', (e) => e.preventDefault());
+
+// ── Update ─────────────────────────────────────────────
+function update(dt) {
+  if (gameOver) return;
+
+  ship.update(dt);
+
+  // Spawn asteroids
+  spawnTimer += dt;
+  if (spawnTimer >= nextSpawn) {
+    spawnTimer = 0;
+    nextSpawn = getSpawnInterval();
+    asteroids.push(createAsteroid());
+  }
+
+  // Update asteroids
+  for (const a of asteroids) {
+    if (a.state === 'normal') {
+      a.x -= a.speed * dt;
+      // Check collision with ship
+      if (dist(a, ship) < a.radius + ship.hitRadius) {
+        a.dead = true;
+        lives--;
+        spawnExplosion(a.x, a.y, a.radius);
+        if (lives <= 0) {
+          lives = 0;
+          gameOver = true;
+          if (score > highScore) {
+            highScore = score;
+            localStorage.setItem('asteroidHighScore', highScore);
+          }
+        }
+      }
+      // Remove if off-screen left
+      if (a.x < -a.radius * 2) {
+        a.dead = true;
+      }
+    } else if (a.state === 'burning') {
+      a.burnTimer += dt;
+      const progress = a.burnTimer / a.burnDuration;
+      a.radius = a.baseRadius * (1 - progress);
+      spawnFireParticles(a.x, a.y, 2);
+      if (a.burnTimer >= a.burnDuration || a.radius <= 1) {
+        a.dead = true;
+      }
+    }
+  }
+
+  // Update fireballs
+  for (const f of fireballs) {
+    f.x += f.speed * dt;
+    if (f.x > canvas.width + 20) f.dead = true;
+
+    // Check collision with asteroids
+    for (const a of asteroids) {
+      if (a.dead || a.state === 'burning') continue;
+      if (dist(f, a) < f.radius + a.radius) {
+        f.dead = true;
+        a.state = 'burning';
+        a.burnTimer = 0;
+        a.speed = 0;
+        score += 10;
+        break;
+      }
+    }
+  }
+
+  // Update dynamites
+  const blastRadius = 300; // ~5 asteroids wide
+  for (const d of dynamites) {
+    d.x += d.speed * dt;
+    d.fuseAngle += dt * 15;
+    if (d.x > canvas.width + 20) d.dead = true;
+
+    // First check if dynamite hits any asteroid
+    let hitAsteroid = null;
+    for (const a of asteroids) {
+      if (a.dead) continue;
+      const dx = d.x - a.x;
+      const dy = d.y - a.y;
+      const combinedR = 10 + a.radius;
+      if (dx * dx + dy * dy < combinedR * combinedR) {
+        hitAsteroid = a;
+        break;
+      }
+    }
+
+    // On hit: explode and destroy all asteroids within blast radius
+    if (hitAsteroid) {
+      d.dead = true;
+      spawnExplosion(hitAsteroid.x, hitAsteroid.y, blastRadius * 0.5);
+      for (const a of asteroids) {
+        if (a.dead) continue;
+        const dx = hitAsteroid.x - a.x;
+        const dy = hitAsteroid.y - a.y;
+        if (dx * dx + dy * dy < blastRadius * blastRadius) {
+          a.dead = true;
+          score += 15;
+          spawnExplosion(a.x, a.y, a.radius);
+        }
+      }
+    }
+  }
+
+  // Update particles
+  for (const p of particles) {
+    p.life -= dt;
+    if (p.life <= 0) { p.dead = true; continue; }
+
+    if (p.type === 'ring') {
+      const progress = 1 - (p.life / p.maxLife);
+      p.radius = 5 + (p.maxRadius - 5) * progress;
+    } else {
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      if (p.type === 'debris') {
+        p.vy += 60 * dt;
+      }
+    }
+  }
+
+  // Cleanup dead objects
+  asteroids = asteroids.filter(a => !a.dead);
+  fireballs = fireballs.filter(f => !f.dead);
+  dynamites = dynamites.filter(d => !d.dead);
+  particles = particles.filter(p => !p.dead);
+}
+
+// ── Draw ───────────────────────────────────────────────
+function draw() {
+  // Background
+  ctx.fillStyle = '#0a0a1a';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Stars
+  for (const s of stars) {
+    ctx.fillStyle = `rgba(255, 255, 255, ${s.brightness})`;
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Background asteroids (blurry, decorative)
+  ctx.save();
+  ctx.filter = 'blur(3px)';
+  for (const ba of bgAsteroids) {
+    ctx.fillStyle = `rgba(100, 100, 110, ${ba.opacity})`;
+    ctx.beginPath();
+    ctx.moveTo(ba.x + ba.points[0].x, ba.y + ba.points[0].y);
+    for (let i = 1; i < ba.points.length; i++) {
+      ctx.lineTo(ba.x + ba.points[i].x, ba.y + ba.points[i].y);
+    }
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.restore();
+
+  // Asteroids
+  for (const a of asteroids) {
+    if (a.radius <= 0) continue;
+
+    ctx.save();
+    ctx.translate(a.x, a.y);
+
+    if (a.state === 'burning') {
+      // Fire glow
+      const glowGrad = ctx.createRadialGradient(0, 0, a.radius * 0.3, 0, 0, a.radius * 1.5);
+      glowGrad.addColorStop(0, 'rgba(255, 100, 0, 0.4)');
+      glowGrad.addColorStop(1, 'rgba(255, 50, 0, 0)');
+      ctx.fillStyle = glowGrad;
+      ctx.beginPath();
+      ctx.arc(0, 0, a.radius * 1.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Asteroid body
+    const colorVal = a.state === 'burning' ? 80 : 140;
+    ctx.fillStyle = a.state === 'burning'
+      ? `rgb(${colorVal + 60}, ${colorVal - 30}, ${colorVal - 60})`
+      : `rgb(${colorVal}, ${colorVal - 10}, ${colorVal - 20})`;
+    ctx.strokeStyle = a.state === 'burning' ? '#f60' : '#888';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    for (let i = 0; i < a.points.length; i++) {
+      const scale = a.radius / a.baseRadius;
+      const px = Math.cos(a.points[i].angle) * a.points[i].r * scale;
+      const py = Math.sin(a.points[i].angle) * a.points[i].r * scale;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  // Fireballs
+  for (const f of fireballs) {
+    // Glow
+    const grad = ctx.createRadialGradient(f.x, f.y, 0, f.x, f.y, f.radius * 2.5);
+    grad.addColorStop(0, 'rgba(255, 200, 50, 0.9)');
+    grad.addColorStop(0.4, 'rgba(255, 120, 0, 0.5)');
+    grad.addColorStop(1, 'rgba(255, 80, 0, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(f.x, f.y, f.radius * 2.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Core
+    ctx.fillStyle = '#ffe060';
+    ctx.beginPath();
+    ctx.arc(f.x, f.y, f.radius * 0.6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Dynamites
+  for (const d of dynamites) {
+    ctx.save();
+    ctx.translate(d.x, d.y);
+
+    // Body (red cylinder)
+    ctx.fillStyle = '#c22';
+    ctx.strokeStyle = '#a00';
+    ctx.lineWidth = 1;
+    ctx.fillRect(-d.width / 2, -d.height / 2, d.width, d.height);
+    ctx.strokeRect(-d.width / 2, -d.height / 2, d.width, d.height);
+
+    // Label stripe
+    ctx.fillStyle = '#ffd700';
+    ctx.fillRect(-3, -d.height / 2, 6, d.height);
+
+    // Fuse
+    ctx.strokeStyle = '#654';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(d.width / 2, -d.height / 2 + 1);
+    ctx.lineTo(d.width / 2 + 5, -d.height / 2 - 5);
+    ctx.stroke();
+
+    // Spark on fuse
+    const sparkX = d.width / 2 + 5;
+    const sparkY = -d.height / 2 - 5;
+    ctx.fillStyle = `hsl(${(d.fuseAngle * 60) % 360}, 100%, 70%)`;
+    ctx.beginPath();
+    ctx.arc(sparkX, sparkY, 2.5 + Math.sin(d.fuseAngle) * 1, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // Particles
+  for (const p of particles) {
+    if (p.life <= 0) continue;
+    const alpha = Math.max(0, p.life / p.maxLife);
+
+    if (p.type === 'ring') {
+      ctx.strokeStyle = `rgba(255, 170, 0, ${alpha * 0.6})`;
+      ctx.lineWidth = 3 * alpha;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+      ctx.stroke();
+    } else {
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.radius * alpha, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // Ship
+  ship.draw();
+
+  // HUD - Lives
+  ctx.fillStyle = '#fff';
+  ctx.font = '16px Courier New';
+  ctx.fillText('LIVES:', 15, 30);
+  for (let i = 0; i < lives; i++) {
+    const lx = 90 + i * 28;
+    const ly = 25;
+    ctx.fillStyle = '#dde';
+    ctx.strokeStyle = '#8af';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(lx + 10, ly);
+    ctx.lineTo(lx - 6, ly - 7);
+    ctx.lineTo(lx - 3, ly);
+    ctx.lineTo(lx - 6, ly + 7);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  // HUD - Score
+  ctx.fillStyle = '#fff';
+  ctx.font = '18px Courier New';
+  ctx.textAlign = 'right';
+  ctx.fillText('SCORE: ' + score, canvas.width - 20, 30);
+  ctx.fillStyle = '#fa0';
+  ctx.font = '14px Courier New';
+  ctx.fillText('HIGH: ' + highScore, canvas.width - 20, 50);
+  ctx.textAlign = 'left';
+
+  // HUD - Weapon indicators
+  ctx.font = '13px Courier New';
+  ctx.fillStyle = '#f80';
+  ctx.fillText('ALT: Fireball (' + (3 - fireballs.length) + '/3)', 15, canvas.height - 35);
+  ctx.fillStyle = '#c22';
+  ctx.fillText('SPACE: Dynamite (' + (1 - dynamites.length) + '/1)', 15, canvas.height - 15);
+
+  // Game over screen
+  if (gameOver) {
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.fillStyle = '#f44';
+    ctx.font = 'bold 60px Courier New';
+    ctx.textAlign = 'center';
+    ctx.fillText('GAME OVER', canvas.width / 2, canvas.height / 2 - 40);
+
+    ctx.fillStyle = '#fff';
+    ctx.font = '28px Courier New';
+    ctx.fillText('Score: ' + score, canvas.width / 2, canvas.height / 2 + 20);
+
+    ctx.fillStyle = '#fa0';
+    ctx.font = '22px Courier New';
+    ctx.fillText('High Score: ' + highScore, canvas.width / 2, canvas.height / 2 + 55);
+
+    ctx.fillStyle = '#8af';
+    ctx.font = '20px Courier New';
+    ctx.fillText('Press R to Restart', canvas.width / 2, canvas.height / 2 + 95);
+    ctx.textAlign = 'left';
+  }
+}
+
+// ── Reset ──────────────────────────────────────────────
+function resetGame() {
+  score = 0;
+  lives = 5;
+  gameOver = false;
+  asteroids = [];
+  fireballs = [];
+  dynamites = [];
+  particles = [];
+  spawnTimer = 0;
+  nextSpawn = 2;
+  ship.init();
+}
+
+// ── Game Loop ──────────────────────────────────────────
+function gameLoop(timestamp) {
+  const dt = Math.min((timestamp - lastTime) / 1000, 0.05);
+  lastTime = timestamp;
+
+  update(dt);
+  draw();
+
+  requestAnimationFrame(gameLoop);
+}
+
+// ── Init ───────────────────────────────────────────────
+generateStars();
+generateBackgroundAsteroids();
+ship.init();
+requestAnimationFrame((t) => {
+  lastTime = t;
+  gameLoop(t);
+});
+</script>
+</body>
+</html>
